@@ -751,7 +751,8 @@ class CertificateRequestBaseProvider:
         # Remove script if param is empty
         if not param:
             if file_exists:
-                os.unlink(filepath)
+                if not check_mode:
+                    os.unlink(filepath)
                 return True
             return False
 
