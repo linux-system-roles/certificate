@@ -151,12 +151,18 @@
               - cert.key_size | default(2048) == cert_issued.key_size
             fail_msg: >-
               {{ cert.key_size | default(2048) }} != {{ cert_issued.key_size }}
+          when: not (cert.key_type | default('') is match('^ML-DSA-'))
+
+        - name: Verify subject key type
+          assert:
+            that: cert.key_type == cert_issued.key_type
+            fail_msg: "{{ cert.key_type }} != {{ cert_issued.key_type }}"
+          when: cert.key_type is defined
 
         - name: Verify certificate Key Usage
           vars:
-            default_ku:
-              - digital_signature
-              - key_encipherment
+            default_ku: "{{ ['digital_signature'] if (cert.key_type | default('') is match('^ML-DSA-'))
+              else ['digital_signature', 'key_encipherment'] }}"
             expected: "{{ cert.key_usage | d(default_ku) | sort }}"
             actual: "{{ cert_issued.extensions.keyUsage.value | sort }}"
           assert:

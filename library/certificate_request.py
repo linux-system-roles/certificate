@@ -71,7 +71,17 @@ options:
   key_size:
     description:
       - Generate keys with a specific keysize in bits, by default 2048.
+      - Must not be set for ML-DSA.
     type: int
+  key_type:
+    description:
+      - Subject key type; omitted uses certmonger's configured default.
+      - ML-DSA requires certmonger 0.80.1 or later and managed-node Python
+        cryptography 49 or later with a compatible backend.
+      - The CA, crypto policy and relying clients must support the selected type.
+      - The self-sign CA uses certmonger's local RSA signing key.
+    type: str
+    choices: [RSA, EC, ML-DSA-44, ML-DSA-65, ML-DSA-87]
   ca:
     description:
       - CA that will issue the certificate. The available options
@@ -109,6 +119,8 @@ options:
   key_usage:
     description:
       - Allowed Key Usage for the certificate.
+      - Defaults to digitalSignature for ML-DSA, and digitalSignature plus
+        keyEncipherment otherwise. ML-DSA permits signing usages only.
     choices:
       - digitalSignature
       - nonRepudiation
@@ -121,9 +133,6 @@ options:
       - decipherOnly
     type: list
     elements: str
-    default:
-      - digitalSignature
-      - keyEncipherment
   extended_key_usage:
     description:
       - Extended Key Usage attributes to be present in the
@@ -353,6 +362,11 @@ class CertificateRequestModule(AnsibleModule):
 
         self._provider = None
         super(CertificateRequestModule, self).__init__(argument_spec, *args, **kwargs)
+        if self.params.get("key_usage") is None:
+            if (self.params.get("key_type") or "").startswith("ML-DSA-"):
+                self.params["key_usage"] = ["digitalSignature"]
+            else:
+                self.params["key_usage"] = list(KEY_USAGE_DEFAULTS)
 
         # Set to True to see logs on the Host machine using `journalctl -f`
         #   TIP: "grep certificate_request" will help you find relevant entries.
@@ -379,6 +393,9 @@ class CertificateRequestModule(AnsibleModule):
             provider_config_directory=dict(type="str", default="/etc/certmonger"),
             provider=dict(type="str", default="certmonger"),
             key_size=dict(type="int", default=None),
+            key_type=dict(
+                type="str", choices=["RSA", "EC", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]
+            ),
             owner=dict(type="str"),
             group=dict(type="str"),
             mode=dict(type="raw"),
@@ -386,7 +403,7 @@ class CertificateRequestModule(AnsibleModule):
             key_usage=dict(
                 type="list",
                 choices=KEY_USAGE_CHOICES,
-                default=KEY_USAGE_DEFAULTS,
+                default=None,
                 elements="str",
             ),
             extended_key_usage=dict(

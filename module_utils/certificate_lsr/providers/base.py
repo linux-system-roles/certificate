@@ -56,7 +56,9 @@ class FakeBaseClass(object):
 
 try:
     from cryptography import x509
+    from cryptography.exceptions import InternalError, UnsupportedAlgorithm
     from cryptography.hazmat.backends import default_backend
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
     from cryptography.x509.oid import NameOID, ObjectIdentifier
 except ImportError:
     HAS_CRYPTOGRAPHY = False
@@ -73,6 +75,27 @@ else:
     IPSEC_END_SYSTEM = ObjectIdentifier("1.3.6.1.5.5.7.3.5")
     IPSEC_TUNNEL = ObjectIdentifier("1.3.6.1.5.5.7.3.6")
     IPSEC_USER = ObjectIdentifier("1.3.6.1.5.5.7.3.7")
+
+# ML-DSA is not present in older versions of cryptography.  Keep those
+# installations usable for the existing RSA and EC certificate requests.
+PUBLIC_KEY_TYPES = []
+if HAS_CRYPTOGRAPHY:
+    PUBLIC_KEY_TYPES = [
+        (rsa.RSAPublicKey, "RSA"),
+        (ec.EllipticCurvePublicKey, "EC"),
+    ]
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+    except ImportError:
+        pass
+    else:
+        PUBLIC_KEY_TYPES.extend(
+            [
+                (mldsa.MLDSA44PublicKey, "ML-DSA-44"),
+                (mldsa.MLDSA65PublicKey, "ML-DSA-65"),
+                (mldsa.MLDSA87PublicKey, "ML-DSA-87"),
+            ]
+        )
 
 try:
     from pyasn1.codec.der import decoder
@@ -247,8 +270,10 @@ class CertificateProxy:
             "principal",
             "auto_renew",
             "key_size",
+            "key_type",
         ]
         info = {k: v for k, v in params.items() if k in map_attrs}
+        info.setdefault("key_type", None)
 
         info["subject"] = cls._get_subject_from_params(params)
         if info.get("ip"):
@@ -306,17 +331,39 @@ class CertificateProxy:
 
         """
         # pylint: disable=protected-access
-        if csr_pem:
-            x509_obj = x509.load_pem_x509_csr(csr_pem, default_backend())
-        elif cert_pem:
-            x509_obj = x509.load_pem_x509_certificate(cert_pem, default_backend())
-        else:
+        if not csr_pem and not cert_pem:
             return None
+        try:
+            if csr_pem:
+                x509_obj = x509.load_pem_x509_csr(csr_pem, default_backend())
+            else:
+                x509_obj = x509.load_pem_x509_certificate(cert_pem, default_backend())
+            try:
+                public_key = x509_obj.public_key()
+            except (InternalError, ValueError):
+                # Older backends use these exceptions for unknown public key types.
+                raise UnsupportedAlgorithm("Unsupported subject public key")
+        except UnsupportedAlgorithm:
+            module.fail_json(
+                msg=(
+                    "Cannot decode the existing certificate or CSR subject public key. "
+                    "ML-DSA requires managed-node Python cryptography >= 49.0.0 "
+                    "with an ML-DSA-capable backend."
+                )
+            )
 
         cert_like = cls(module)
         info = cert_like._get_info_from_x509(x509_obj)
         info["auto_renew"] = auto_renew
-        info["key_size"] = x509_obj.public_key().key_size
+        info["key_size"] = getattr(public_key, "key_size", None)
+        info["key_type"] = next(
+            (
+                name
+                for key_class, name in PUBLIC_KEY_TYPES
+                if isinstance(public_key, key_class)
+            ),
+            None,
+        )
         cert_like.cert_data = info
         return cert_like
 
@@ -508,10 +555,21 @@ class CertificateProxy:
             )
         )
 
+        requested_key_type = cert_request.cert_data.get("key_type")
+        if requested_key_type and not self.cert_data.get("key_type"):
+            self._module.fail_json(
+                msg=(
+                    "Cannot identify the existing certificate or CSR subject key type; "
+                    "cannot safely select key_type {0}."
+                ).format(requested_key_type)
+            )
+
         # Remove empty sequences and strings, false and None values
         #   before comparison happens
         cert_request_info = {k: v for k, v in cert_request.cert_data.items() if v}
         cert_from_pem_info = {k: v for k, v in self.cert_data.items() if v}
+        if not requested_key_type:
+            cert_from_pem_info.pop("key_type", None)
         # remove key_size if it is empty in the cert_request - if key_size is in the request
         # it will have a real non-null and non-zero value e.g. 4096
         if not cert_request.cert_data.get("key_size") and cert_from_pem_info.get(
@@ -736,8 +794,11 @@ class CertificateRequestBaseProvider:
             self.message += " Pre/Post run hooks updated."
             issue_or_update_cert = True
 
-        if issue_or_update_cert and not check_mode:
-            self.request_certificate()
+        if issue_or_update_cert:
+            if check_mode:
+                self.changed = True
+            else:
+                self.request_certificate()
 
         updated_fs_attrs = self._set_user_and_group_if_different()
         if updated_fs_attrs:
@@ -751,7 +812,8 @@ class CertificateRequestBaseProvider:
         # Remove script if param is empty
         if not param:
             if file_exists:
-                os.unlink(filepath)
+                if not check_mode:
+                    os.unlink(filepath)
                 return True
             return False
 
