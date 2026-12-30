@@ -6,8 +6,12 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
-import shlex
 import traceback
+
+try:
+    from shlex import quote as shell_quote
+except ImportError:
+    from pipes import quote as shell_quote
 
 # Yes, yes, yes - distutils is deprecated - but we still have to support
 # older platforms which do not have packaging.version - so tell ansible-test
@@ -87,6 +91,12 @@ class CertmongerDBus:
             self._get_request_from_path(request_path) for request_path in request_paths
         ]
 
+    def get_supported_key_types(self):
+        """Return the key types supported by the certmonger daemon."""
+        return self._certmonger_bus_obj.get_supported_key_types(
+            dbus_interface=self.DBUS_CM_IF
+        )
+
 
 class CertificateRequestCertmongerProvider(base.CertificateRequestBaseProvider):
     """Certmonger provider for certificate Linux System Role."""
@@ -126,6 +136,97 @@ class CertificateRequestCertmongerProvider(base.CertificateRequestBaseProvider):
         """Validate module input."""
         principal = self.module.params.get("principal") or []
         ca = self.module.params.get("ca")
+        key_type = self.module.params.get("key_type") or ""
+        if key_type.startswith("ML-DSA-"):
+            if self.module.params.get("key_size") is not None:
+                self.module.fail_json(
+                    msg="key_size must not be set for ML-DSA; select the parameter set using key_type"
+                )
+            allowed = {"digitalSignature", "nonRepudiation", "keyCertSign", "cRLSign"}
+            invalid = set(self.module.params.get("key_usage") or []) - allowed
+            if invalid:
+                self.module.fail_json(
+                    msg="ML-DSA key_usage permits only digitalSignature, nonRepudiation, "
+                    "keyCertSign, cRLSign; remove: {0}".format(", ".join(sorted(invalid)))
+                )
+
+            version = self.certmonger_version
+            if version < CertificateVersion("0.80.1"):
+                self.module.fail_json(
+                    msg="ML-DSA requires certmonger >= 0.80.1; installed version is {0}".format(
+                        version
+                    )
+                )
+            try:
+                import cryptography
+            except ImportError:
+                self.module.fail_json(
+                    msg="ML-DSA requires managed-node Python cryptography >= 49.0.0 "
+                    "with an ML-DSA-capable backend; cryptography is not installed"
+                )
+            crypto_version = cryptography.__version__
+            if CertificateVersion(crypto_version) < CertificateVersion("49.0.0"):
+                self.module.fail_json(
+                    msg="ML-DSA requires managed-node Python cryptography >= 49.0.0 "
+                    "with an ML-DSA-capable backend; installed version is {0}".format(
+                        crypto_version
+                    )
+                )
+            try:
+                from cryptography.hazmat.primitives.asymmetric import mldsa
+            except ImportError:
+                self.module.fail_json(
+                    msg="ML-DSA requires managed-node Python cryptography >= 49.0.0 "
+                    "with an ML-DSA-capable backend"
+                )
+            is_supported = getattr(mldsa, "is_supported", None)
+            if is_supported is not None and not is_supported():
+                self.module.fail_json(
+                    msg="ML-DSA requires managed-node Python cryptography >= 49.0.0 "
+                    "with an ML-DSA-capable backend; installed version is {0}".format(
+                        crypto_version
+                    )
+                )
+            if self.module.params.get("booted"):
+                if key_type not in self._certmonger_dbus.get_supported_key_types():
+                    self.module.fail_json(
+                        msg="The installed certmonger does not support key_type {0}".format(
+                            key_type
+                        )
+                    )
+
+        if key_type:
+            if self.exists_in_certmonger:
+                if not self.existing_certificate:
+                    self.module.fail_json(
+                        msg="The tracked request has no issued certificate; wait for "
+                        "issuance or inspect certmonger before selecting key_type"
+                    )
+                self._validate_tracked_key()
+            elif os.path.lexists(self.certificate_key_path):
+                self.module.fail_json(
+                    msg="Cannot select key_type for an untracked existing key; "
+                    "choose a new certificate name or remove the key explicitly"
+                )
+            if self.existing_certificate and not self.existing_certificate.cert_data.get(
+                "key_type"
+            ):
+                self.module.fail_json(
+                    msg="Cannot identify the existing certificate subject key type; "
+                    "cannot safely select key_type"
+                )
+        elif (
+            self.module.params.get("key_size") is not None
+            and self.exists_in_certmonger
+            and self.existing_certificate
+            and (self.existing_certificate.cert_data.get("key_type") or "").startswith(
+                "ML-DSA-"
+            )
+        ):
+            self.module.fail_json(
+                msg="key_size cannot be applied to an existing ML-DSA key; omit "
+                "key_size or select a classical key_type"
+            )
 
         # 'IPA' CA requires principal to be set
         if ca.lower() == "ipa" and not principal:
@@ -271,6 +372,8 @@ class CertificateRequestCertmongerProvider(base.CertificateRequestBaseProvider):
             owner, group, mode = self._get_permissions()
             if not any([owner, group, mode]):
                 return False
+            if getattr(self.module, "check_mode", False):
+                return True
             if owner:
                 self.command_systemd(
                     [
@@ -321,28 +424,38 @@ class CertificateRequestCertmongerProvider(base.CertificateRequestBaseProvider):
 
         return False
 
+    def _validate_tracked_key(self):
+        # Reissuing without the private key can hang certmonger (RHEL-69043).
+        keyfile = self._certmonger_metadata.get("key-file")
+        if keyfile and not os.path.isfile(keyfile):
+            self.module.fail_json(
+                msg="Resubmitting a request without the private key file may hang "
+                "certmonger. Please, stop monitoring certificate '{0}' before "
+                "reissuing.".format(self._certmonger_metadata.get("nickname"))
+            )
+
     def request_certificate(self):
         """Issue or update a certificate using certmonger."""
         # pylint: disable=useless-else-on-loop
         getcert_bin = self.module.get_bin_path("getcert", required=True)
         command = [getcert_bin]
+        key_type = self.module.params.get("key_type")
 
         if self.exists_in_certmonger:
-            # if certificate exists in certmonger and key-file is missing,
-            # reissuing the certificate will hang certmonger.
-            # See: https://issues.redhat.com/browse/RHEL-69043
-            keyfile = self._certmonger_metadata.get("key-file")
-            if keyfile and not os.path.isfile(keyfile):
-                self.module.fail_json(
-                    "Resubmiting a request without the private key "
-                    "file may hang certmonger. Please, stop monitoring "
-                    "certificate '{0}' before reissuing.".format(
-                        self._certmonger_metadata.get("nickname")
-                    )
-                )
-            command += ["resubmit"]
+            self._validate_tracked_key()
+            if key_type and key_type != self.existing_certificate.cert_data["key_type"]:
+                command += ["rekey", "-G", key_type]
+            else:
+                command += ["resubmit"]
         else:
+            if key_type and os.path.lexists(self.certificate_key_path):
+                self.module.fail_json(
+                    msg="Cannot select key_type for an untracked existing key; "
+                    "choose a new certificate name or remove the key explicitly"
+                )
             command += ["request"]
+            if key_type:
+                command += ["-G", key_type]
 
         # Set common name
         if self.csr.subject:
@@ -383,15 +496,32 @@ class CertificateRequestCertmongerProvider(base.CertificateRequestBaseProvider):
         # Set auto_renew
         command += self.set_auto_renew(self.csr.auto_renew)
 
-        # Set certificate key size
+        # ML-DSA parameter sets are selected by -G, not the bit-size option.
         key_size = self.module.params.get("key_size")
-        allow_key_size_update = self.certmonger_version >= CertificateVersion("0.79.0")
-        if key_size is not None and not allow_key_size_update:
-            self.module.fail_json(
-                msg="Your certmonger version does not support attribute 'key_size'"
+        effective_key_type = key_type
+        if self.exists_in_certmonger and self.existing_certificate:
+            observed_type = self.existing_certificate.cert_data.get("key_type") or ""
+            if not effective_key_type:
+                effective_key_type = observed_type
+            elif (
+                observed_type.startswith("ML-DSA-")
+                and key_type in ("RSA", "EC")
+                and key_size is None
+            ):
+                # certmonger retains the ML-DSA generation size on a type change.
+                key_size = 2048 if key_type == "RSA" else 256
+        if not (effective_key_type or "").startswith("ML-DSA-"):
+            allow_key_size_update = self.certmonger_version >= CertificateVersion(
+                "0.79.0"
             )
-        if not self.exists_in_certmonger or allow_key_size_update:
-            command += ["-g", str(key_size)]
+            if key_size is not None and not allow_key_size_update:
+                self.module.fail_json(
+                    msg="Your certmonger version does not support attribute 'key_size'"
+                )
+            if (not key_type or key_size is not None) and (
+                not self.exists_in_certmonger or allow_key_size_update
+            ):
+                command += ["-g", str(key_size)]
 
         self.module.debug("Certmonger command: {0}".format(command))
 
@@ -424,6 +554,16 @@ class CertificateRequestCertmongerProvider(base.CertificateRequestBaseProvider):
         if self.module.params.get("booted"):
             self._run_command(command, check_rc=True)
         else:
+            if key_type and not self.exists_in_certmonger:
+                command = [
+                    "/bin/sh",
+                    "-c",
+                    'key=$1; shift; if test -e "$key" || test -L "$key"; then '
+                    'echo "Cannot select key_type for an untracked existing key" >&2; '
+                    'exit 1; fi; exec "$@"',
+                    "sh",
+                    self.certificate_key_path,
+                ] + command
             self.command_systemd(command)
         self.changed = True
 
@@ -434,7 +574,7 @@ class CertificateRequestCertmongerProvider(base.CertificateRequestBaseProvider):
         # or multiple role invocations
         commands_file = "/var/lib/certmonger/system-roles-create.commands"
         with open(commands_file, "a") as f:
-            f.write(" ".join(shlex.quote(arg) for arg in command) + "\n")
+            f.write(" ".join(shell_quote(arg) for arg in command) + "\n")
 
         # Create systemd unit content
         unit_name = "system-roles-certmonger-create.service"

@@ -68,7 +68,17 @@ argument_specs:
           key_size:
             type: int
             description: >
-              The key size in bits.
+              The key size in bits. Must not be set for ML-DSA.
+          key_type:
+            type: str
+            choices: [RSA, EC, ML-DSA-44, ML-DSA-65, ML-DSA-87]
+            description: >
+              Subject key type. When omitted, certmonger's configured default
+              applies. ML-DSA requires certmonger 0.80.1 or newer and
+              managed-node Python cryptography 49 or newer with a compatible
+              backend. The CA, crypto policy and relying clients must support
+              the selected type. The self-sign CA uses certmonger's local RSA
+              signing key, not an ML-DSA signing key.
           common_name:
             type: str
             description: >
@@ -110,11 +120,10 @@ argument_specs:
               - cRLSign
               - encipherOnly
               - decipherOnly
-            default:
-              - digitalSignature
-              - keyEncipherment
             description: >
-              The allowed Key Usage extensions for the certificate.
+              The allowed Key Usage extensions for the certificate. Defaults
+              to digitalSignature for ML-DSA, and digitalSignature plus
+              keyEncipherment otherwise. ML-DSA permits signing usages only.
           extended_key_usage:
             type: list
             elements: str

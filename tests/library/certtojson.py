@@ -4,9 +4,15 @@ from ansible.module_utils.basic import AnsibleModule
 
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from pyasn1.codec.der import decoder
 from pyasn1.type import char, namedtype, tag, univ
 import struct
+
+try:
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+except ImportError:
+    mldsa = None
 
 
 def load_unknown_certificate_from_data(cert_data):
@@ -219,6 +225,19 @@ def parse_certificate_extensions(cert):
 def decode_certificate(filename):
     """Decode certificate found in filename."""
     cert = load_certificate_from_file(filename)
+    public_key = cert.public_key()
+    key_types = [(rsa.RSAPublicKey, "RSA"), (ec.EllipticCurvePublicKey, "EC")]
+    if mldsa is not None:
+        key_types.extend(
+            [
+                (mldsa.MLDSA44PublicKey, "ML-DSA-44"),
+                (mldsa.MLDSA65PublicKey, "ML-DSA-65"),
+                (mldsa.MLDSA87PublicKey, "ML-DSA-87"),
+            ]
+        )
+    key_type = next(
+        (name for cls, name in key_types if isinstance(public_key, cls)), None
+    )
     result = {
         "validity": {
             k: parse_cert_timestamp(getattr(cert, k, None))
@@ -229,7 +248,8 @@ def decode_certificate(filename):
             "algorithm": cert.signature_algorithm_oid._name,
             "signature": to_hex_str(cert.signature),
         },
-        "key_size": cert.public_key().key_size,
+        "key_size": getattr(public_key, "key_size", None),
+        "key_type": key_type,
         "subject": [
             {
                 "name": attr.oid._name,  # pylint: disable=protected-access

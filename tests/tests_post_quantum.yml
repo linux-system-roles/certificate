@@ -1,0 +1,465 @@
+# SPDX-License-Identifier: MIT
+---
+- name: Exercise post-quantum certificate lifecycle
+  hosts: all
+  become: true
+  vars:
+    __pq_types:
+      - ML-DSA-44
+      - ML-DSA-65
+      - ML-DSA-87
+    __pq_names:
+      - mldsa44
+      - mldsa65
+      - mldsa87
+    __pq_initial_requests:
+      - name: "{{ __pq_dir.path }}/mldsa44"
+        dns: pq.example.com
+        ca: self-sign
+        key_type: ML-DSA-44
+      - name: "{{ __pq_dir.path }}/mldsa65"
+        dns: pq.example.com
+        ca: self-sign
+        key_type: ML-DSA-65
+      - name: "{{ __pq_dir.path }}/mldsa87"
+        dns: pq.example.com
+        ca: self-sign
+        key_type: ML-DSA-87
+    __pq_resubmit_request:
+      - name: "{{ __pq_dir.path }}/mldsa65"
+        dns:
+          - pq.example.com
+          - changed.example.com
+        ca: self-sign
+        key_type: ML-DSA-65
+    __pq_rekey_request:
+      - name: "{{ __pq_dir.path }}/mldsa65"
+        dns:
+          - pq.example.com
+          - changed.example.com
+        ca: self-sign
+        key_type: ML-DSA-87
+  tasks:
+    - name: Load role platform variables and boot state
+      include_tasks: tasks/run_role_with_clear_facts.yml
+      vars:
+        __sr_tasks_from: set_vars.yml
+        __sr_public: true
+
+    - name: Require a booted managed system
+      assert:
+        that: __certificate_is_booted | bool
+        fail_msg: Post-quantum lifecycle tests require a booted managed system.
+
+    - name: Read installed certmonger version
+      command: certmonger --version
+      register: __pq_version_output
+      changed_when: false
+
+    - name: Extract certmonger version
+      set_fact:
+        __pq_version: "{{ __pq_version_output.stdout | regex_search('[0-9]+\\.[0-9]+(?:\\.[0-9]+)?') }}"
+
+    - name: Require a recognizable certmonger version
+      assert:
+        that: __pq_version is string and __pq_version | length > 0
+        fail_msg: "Unable to determine certmonger version from {{ __pq_version_output.stdout }}"
+
+    - name: Probe supported certmonger key types
+      when: __pq_version is version('0.80.1', '>=')
+      block:
+        - name: Start certmonger for its capability query
+          service:
+            name: certmonger
+            state: started
+
+        - name: Query compiled key types over D-Bus
+          command:
+            argv:
+              - busctl
+              - call
+              - org.fedorahosted.certmonger
+              - /org/fedorahosted/certmonger
+              - org.fedorahosted.certmonger
+              - get_supported_key_types
+          register: __pq_capabilities
+          changed_when: false
+
+    - name: Report an unsupported certmonger
+      debug:
+        msg: >-
+          Skipping post-quantum lifecycle: certmonger {{ __pq_version }} is older than
+          0.80.1 or does not advertise all three ML-DSA parameter sets.
+      when: >-
+        __pq_version is version('0.80.1', '<') or
+        (__pq_types | difference((__pq_capabilities.stdout | default('')) |
+          regex_findall('ML-DSA-(?:44|65|87)')) | length > 0)
+
+    - name: Test all supported ML-DSA variants and transitions
+      when:
+        - __pq_version is version('0.80.1', '>=')
+        - __pq_types | difference((__pq_capabilities.stdout | default('')) |
+          regex_findall('ML-DSA-(?:44|65|87)')) | length == 0
+      block:
+        - name: Create a private test-owned directory
+          tempfile:
+            state: directory
+            path: "{{ __certificate_default_directory }}/certs"
+            prefix: certificate-post-quantum-
+          register: __pq_dir
+
+        - name: Issue all three ML-DSA certificates
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            certificate_requests: "{{ __pq_initial_requests }}"
+
+        - name: Assert initial requests changed the role
+          assert:
+            that: certificate_is_changed | bool
+
+        - name: Parse the issued certificate subject public keys
+          certtojson:
+            filename: "{{ __pq_dir.path }}/{{ item }}.crt"
+          loop: "{{ __pq_names }}"
+          register: __pq_parsed
+          changed_when: false
+
+        - name: Assert each subject has the requested key type
+          assert:
+            that: item.0.certificate.key_type == item.1
+            fail_msg: "Unexpected subject key type for {{ item.0.item }}"
+          loop: "{{ __pq_parsed.results | zip(__pq_types) | list }}"
+          loop_control:
+            label: "{{ item.1 }}"
+
+        - name: Extract each certificate public key with OpenSSL
+          command:
+            argv:
+              - openssl
+              - x509
+              - -in
+              - "{{ __pq_dir.path }}/{{ item }}.crt"
+              - -pubkey
+              - -noout
+          loop: "{{ __pq_names }}"
+          register: __pq_cert_public
+          changed_when: false
+
+        - name: Extract each private key's public key with OpenSSL
+          command:
+            argv:
+              - openssl
+              - pkey
+              - -in
+              - "{{ __pq_dir.path }}/{{ item }}.key"
+              - -pubout
+          loop: "{{ __pq_names }}"
+          register: __pq_private_public
+          changed_when: false
+          no_log: true
+
+        - name: Assert each certificate matches its private key
+          assert:
+            that: item.0.stdout == item.1.stdout
+            fail_msg: "Certificate public key does not match {{ item.0.item }} private key"
+          loop: "{{ __pq_cert_public.results | zip(__pq_private_public.results) | list }}"
+          loop_control:
+            label: "{{ item.0.item }}"
+
+        - name: Repeat the three requests unchanged
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            certificate_requests: "{{ __pq_initial_requests }}"
+
+        - name: Assert all initial requests are idempotent
+          assert:
+            that: not certificate_is_changed | bool
+
+        - name: Resubmit ML-DSA-65 with an additional DNS name
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            certificate_requests: "{{ __pq_resubmit_request }}"
+
+        - name: Assert the non-key update was applied
+          assert:
+            that: certificate_is_changed | bool
+
+        - name: Read the resubmitted certificate
+          certtojson:
+            filename: "{{ __pq_dir.path }}/mldsa65.crt"
+          register: __pq_resubmitted
+          changed_when: false
+
+        - name: Verify resubmission updated SAN and retained key type
+          assert:
+            that:
+              - __pq_resubmitted.certificate.key_type == 'ML-DSA-65'
+              - "{'name': 'DNS', 'value': 'changed.example.com'} in __pq_resubmitted.certificate.extensions.subjectAltName.value"
+
+        - name: Extract the resubmitted certificate public key
+          command:
+            argv: [openssl, x509, -in, "{{ __pq_dir.path }}/mldsa65.crt", -pubkey, -noout]
+          register: __pq_resubmitted_public
+          changed_when: false
+
+        - name: Extract the resubmitted private key's public key
+          command:
+            argv: [openssl, pkey, -in, "{{ __pq_dir.path }}/mldsa65.key", -pubout]
+          register: __pq_resubmitted_private_public
+          changed_when: false
+          no_log: true
+
+        - name: Assert resubmission preserved the original public key
+          assert:
+            that:
+              - __pq_resubmitted_public.stdout == __pq_cert_public.results[1].stdout
+              - __pq_resubmitted_private_public.stdout == __pq_cert_public.results[1].stdout
+
+        - name: Snapshot certificate and private key before check mode
+          stat:
+            path: "{{ __pq_dir.path }}/mldsa65.{{ item }}"
+            checksum_algorithm: sha256
+          loop: [crt, key]
+          register: __pq_before_check
+
+        - name: Predict the ML-DSA-65 to ML-DSA-87 transition
+          include_tasks:
+            file: tasks/run_role_with_clear_facts.yml
+            apply:
+              check_mode: true
+          vars:
+            certificate_requests: "{{ __pq_rekey_request }}"
+
+        - name: Assert check mode predicts a change
+          assert:
+            that: certificate_is_changed | bool
+
+        - name: Snapshot certificate and private key after check mode
+          stat:
+            path: "{{ __pq_dir.path }}/mldsa65.{{ item }}"
+            checksum_algorithm: sha256
+          loop: [crt, key]
+          register: __pq_after_check
+
+        - name: Assert check mode left both files unchanged
+          assert:
+            that: item.0.stat.checksum == item.1.stat.checksum
+          loop: "{{ __pq_before_check.results | zip(__pq_after_check.results) | list }}"
+          loop_control:
+            label: "{{ item.0.item }}"
+
+        - name: Rekey ML-DSA-65 to ML-DSA-87
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            certificate_requests: "{{ __pq_rekey_request }}"
+
+        - name: Assert rekey changed the request
+          assert:
+            that: certificate_is_changed | bool
+
+        - name: Parse the rekeyed certificate
+          certtojson:
+            filename: "{{ __pq_dir.path }}/mldsa65.crt"
+          register: __pq_rekeyed
+          changed_when: false
+
+        - name: Assert the new subject key type and requested SAN
+          assert:
+            that:
+              - __pq_rekeyed.certificate.key_type == 'ML-DSA-87'
+              - "{'name': 'DNS', 'value': 'changed.example.com'} in __pq_rekeyed.certificate.extensions.subjectAltName.value"
+
+        - name: Extract the rekeyed certificate public key
+          command:
+            argv: [openssl, x509, -in, "{{ __pq_dir.path }}/mldsa65.crt", -pubkey, -noout]
+          register: __pq_rekeyed_public
+          changed_when: false
+
+        - name: Extract the rekeyed private key's public key
+          command:
+            argv: [openssl, pkey, -in, "{{ __pq_dir.path }}/mldsa65.key", -pubout]
+          register: __pq_rekeyed_private_public
+          changed_when: false
+          no_log: true
+
+        - name: Assert rekey replaced the key and certificate and private key match
+          assert:
+            that:
+              - __pq_rekeyed_public.stdout != __pq_cert_public.results[1].stdout
+              - __pq_rekeyed_public.stdout == __pq_rekeyed_private_public.stdout
+
+        - name: Repeat the rekeyed request unchanged
+          include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            certificate_requests: "{{ __pq_rekey_request }}"
+
+        - name: Assert the rekeyed request is idempotent
+          assert:
+            that: not certificate_is_changed | bool
+
+        - name: Snapshot rekeyed files before invalid requests
+          stat:
+            path: "{{ __pq_dir.path }}/mldsa65.{{ item }}"
+            checksum_algorithm: sha256
+          loop: [crt, key]
+          register: __pq_before_invalid
+
+        - name: Reject a numeric key size for ML-DSA
+          block:
+            - name: Request ML-DSA with a key size
+              include_tasks: tasks/run_role_with_clear_facts.yml
+              vars:
+                certificate_requests:
+                  - name: "{{ __pq_dir.path }}/mldsa65"
+                    dns: pq.example.com
+                    ca: self-sign
+                    key_type: ML-DSA-87
+                    key_size: 2048
+          rescue:
+            - name: Capture invalid key-size failure
+              set_fact:
+                __pq_size_error: "{{ ansible_failed_result | to_json }}"
+
+        - name: Assert the key-size validation message
+          assert:
+            that: "'key_size must not be set for ML-DSA' in (__pq_size_error | default(''))"
+
+        - name: Reject an encryption key usage for ML-DSA
+          block:
+            - name: Request ML-DSA with key encipherment
+              include_tasks: tasks/run_role_with_clear_facts.yml
+              vars:
+                certificate_requests:
+                  - name: "{{ __pq_dir.path }}/mldsa65"
+                    dns: pq.example.com
+                    ca: self-sign
+                    key_type: ML-DSA-87
+                    key_usage: [keyEncipherment]
+          rescue:
+            - name: Capture invalid usage failure
+              set_fact:
+                __pq_usage_error: "{{ ansible_failed_result | to_json }}"
+
+        - name: Assert the key-usage validation message
+          assert:
+            that:
+              - "'ML-DSA key_usage permits only' in (__pq_usage_error | default(''))"
+              - "'keyEncipherment' in (__pq_usage_error | default(''))"
+
+        - name: Create an untracked test-owned key
+          copy:
+            src: "{{ __pq_dir.path }}/mldsa65.key"
+            dest: "{{ __pq_dir.path }}/untracked.key"
+            remote_src: true
+            mode: '0600'
+
+        - name: Snapshot the untracked key
+          stat:
+            path: "{{ __pq_dir.path }}/untracked.key"
+            checksum_algorithm: sha256
+          register: __pq_untracked_before
+
+        - name: Reject an existing untracked key
+          block:
+            - name: Request a certificate beside an untracked key
+              include_tasks: tasks/run_role_with_clear_facts.yml
+              vars:
+                certificate_requests:
+                  - name: "{{ __pq_dir.path }}/untracked"
+                    dns: pq.example.com
+                    ca: self-sign
+                    key_type: ML-DSA-65
+          rescue:
+            - name: Capture untracked-key failure
+              set_fact:
+                __pq_untracked_error: "{{ ansible_failed_result | to_json }}"
+
+        - name: Assert the untracked-key validation message
+          assert:
+            that: "'Cannot select key_type for an untracked existing key' in (__pq_untracked_error | default(''))"
+
+        - name: Reject an unsupported key type
+          block:
+            - name: Request an unsupported key type
+              include_tasks: tasks/run_role_with_clear_facts.yml
+              vars:
+                certificate_requests:
+                  - name: "{{ __pq_dir.path }}/mldsa65"
+                    dns: pq.example.com
+                    ca: self-sign
+                    key_type: ML-DSA-999
+          rescue:
+            - name: Capture unsupported-type failure
+              set_fact:
+                __pq_type_error: "{{ ansible_failed_result | to_json }}"
+
+        - name: Assert the unsupported-type validation message
+          assert:
+            that:
+              - "'key_type' in (__pq_type_error | default(''))"
+              - "'ML-DSA-999' in (__pq_type_error | default(''))"
+
+        - name: Snapshot rekeyed files after invalid requests
+          stat:
+            path: "{{ __pq_dir.path }}/mldsa65.{{ item }}"
+            checksum_algorithm: sha256
+          loop: [crt, key]
+          register: __pq_after_invalid
+
+        - name: Assert invalid requests left tracked files unchanged
+          assert:
+            that: item.0.stat.checksum == item.1.stat.checksum
+          loop: "{{ __pq_before_invalid.results | zip(__pq_after_invalid.results) | list }}"
+          loop_control:
+            label: "{{ item.0.item }}"
+
+        - name: Snapshot the untracked key after rejection
+          stat:
+            path: "{{ __pq_dir.path }}/untracked.key"
+            checksum_algorithm: sha256
+          register: __pq_untracked_after
+
+        - name: Check that no untracked certificate was created
+          stat:
+            path: "{{ __pq_dir.path }}/untracked.crt"
+          register: __pq_untracked_certificate
+
+        - name: Assert the untracked key was preserved
+          assert:
+            that:
+              - __pq_untracked_before.stat.checksum == __pq_untracked_after.stat.checksum
+              - not __pq_untracked_certificate.stat.exists
+      always:
+        - name: Find test-owned tracked requests
+          command:
+            argv: [getcert, list, -f, "{{ __pq_dir.path }}/{{ item }}.crt"]
+          loop: "{{ __pq_names + ['untracked'] }}"
+          register: __pq_tracking
+          changed_when: false
+          failed_when: >-
+            __pq_tracking.rc != 0 and not
+            (__pq_tracking.rc == 1 and
+            'No request found that matched arguments.' in __pq_tracking.stdout)
+          environment:
+            LC_ALL: C
+          when: __pq_dir.path is defined
+          tags: tests::cleanup
+
+        - name: Stop tracking test-owned requests
+          command:
+            argv: [getcert, stop-tracking, -f, "{{ __pq_dir.path }}/{{ item.item }}.crt"]
+          loop: "{{ __pq_tracking.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when:
+            - __pq_dir.path is defined
+            - item.rc == 0
+          changed_when: true
+          tags: tests::cleanup
+
+        - name: Remove the test-owned directory
+          file:
+            path: "{{ __pq_dir.path }}"
+            state: absent
+          when: __pq_dir.path is defined
+          tags: tests::cleanup

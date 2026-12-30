@@ -78,6 +78,7 @@ Alternative Names (SAN).
 | group                | Group name (or group id) for the certificate and key files.                                       | str         | no       | *Group running Ansible* |
 | mode                 | The file system permissions for the certificate and key files.                                    | str or octal| no       | -                       |
 | key\_size            | Generate keys with a specific keysize in bits.                                                    | int         | no       | 2048 - See [key\_size](#key_size) |
+| key\_type            | Subject key type: RSA, EC, ML-DSA-44, ML-DSA-65 or ML-DSA-87. See [key_type](#key_type). | str | no | certmonger default |
 | common\_name         | Common Name requested for the certificate subject.                                                | str         | no       | See [common\_name](#common_name)  |
 | country              | Country code requested for the certificate subject.                                               | str         | no       | -                       |
 | state                | State requested for the certificate subject.                                                      | str         | no       | -                       |
@@ -107,6 +108,30 @@ the default minimal-value for `key_size` will be increased over time.
 If you want your certificates to always keep the same `key_size` when
 renewed, set this variable to the desired value.
 
+### key_type
+
+Set `key_type` to `RSA`, `EC`, `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`.
+When omitted, certmonger's configured/default key type applies. Setting a
+classical type explicitly can transition a certificate back from ML-DSA.
+ML-DSA requests require certmonger 0.80.1 or newer, and managed-node Python
+cryptography 49 or newer with an ML-DSA-capable backend. The CA, system crypto
+policy, and relying clients must support the selected algorithm. Do not set
+`key_size` for ML-DSA; select its parameter set using `key_type`.
+
+The `self-sign` CA uses certmonger's `local` CA, which signs with an RSA key;
+an ML-DSA subject key does not imply an ML-DSA-signed chain.
+
+```yaml
+certificate_requests:
+  - name: post-quantum
+    dns: www.example.com
+    ca: self-sign
+    key_type: ML-DSA-65
+```
+
+`certificate_wait: false` reports request acceptance, not completed issuance.
+On a non-booted image, issuance is deferred to first boot.
+
 ### key_usage
 
 Valid values for `key_usage` are:
@@ -121,10 +146,10 @@ Valid values for `key_usage` are:
 * encipherOnly
 * decipherOnly
 
-The defaults for `key_usage` are:
-
-* digitalSignature
-* keyEncipherment
+For ML-DSA, the default is `digitalSignature`; allowed usages are
+`digitalSignature`, `nonRepudiation`, `keyCertSign`, and `cRLSign`.
+For other key types, the defaults are `digitalSignature` and `keyEncipherment`.
+Explicit lists are preserved.
 
 ### extended_key_usage
 
